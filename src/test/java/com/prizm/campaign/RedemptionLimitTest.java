@@ -14,7 +14,15 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -171,6 +179,77 @@ class RedemptionLimitTest {
 
         assertEquals("FAILED", fourth.getResult());
         assertEquals(limitMessage(3), fourth.getMessage());
+    }
+
+    /**
+     * Runs every call on its own thread, released together by a latch. This class is not
+     * @Transactional, so each call gets its own transaction. Any exception in a thread
+     * (e.g. a lock timeout) fails the test rather than being counted as a result.
+     */
+    private static List<RedeemResponse> redeemConcurrently(List<Callable<RedeemResponse>> calls)
+            throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(calls.size());
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            List<Future<RedeemResponse>> futures = new ArrayList<>();
+            for (Callable<RedeemResponse> call : calls) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    return call.call();
+                }));
+            }
+            start.countDown();
+            List<RedeemResponse> results = new ArrayList<>();
+            for (Future<RedeemResponse> f : futures) {
+                results.add(f.get(30, TimeUnit.SECONDS));
+            }
+            return results;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static long countWith(List<RedeemResponse> results, String result, String message) {
+        return results.stream()
+                .filter(r -> result.equals(r.getResult()))
+                .filter(r -> message == null || message.equals(r.getMessage()))
+                .count();
+    }
+
+    @Test
+    void concurrentRedemptionsBySameUserRespectLimit() throws Exception {
+        Campaign c = newCampaign(2, 10);
+        String user = freshUser();
+        List<Callable<RedeemResponse>> calls = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            String code = newVoucher(c.getId()).getCode();
+            calls.add(() -> voucherService.redeem(code, user));
+        }
+
+        List<RedeemResponse> results = redeemConcurrently(calls);
+
+        assertEquals(2, countWith(results, "OK", null));
+        assertEquals(8, countWith(results, "FAILED", limitMessage(2)));
+        assertEquals(2, redemptionRepository.countActiveByUserAndCampaign(user, c.getId()));
+        assertEquals(8, campaignRepository.findById(c.getId()).get().getRemainingStock());
+    }
+
+    @Test
+    void concurrentRedemptionsOfSameVoucherOnlyOneSucceeds() throws Exception {
+        Campaign c = newCampaign(2, 10);
+        String code = newVoucher(c.getId()).getCode();
+        List<Callable<RedeemResponse>> calls = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            String user = freshUser();
+            calls.add(() -> voucherService.redeem(code, user));
+        }
+
+        List<RedeemResponse> results = redeemConcurrently(calls);
+
+        assertEquals(1, countWith(results, "OK", null));
+        assertEquals(9, countWith(results, "FAILED", "Voucher already redeemed"));
+        assertEquals(1, redemptionRepository.findByCampaignId(c.getId()).size());
+        assertEquals(9, campaignRepository.findById(c.getId()).get().getRemainingStock());
     }
 
     @Test
