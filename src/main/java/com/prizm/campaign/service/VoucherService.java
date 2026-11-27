@@ -11,6 +11,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.Date;
 
@@ -31,29 +32,62 @@ public class VoucherService {
     @Autowired
     private AuditClient auditClient;
 
-    public RedeemResponse redeem(String code, String userId) {
+    @Autowired
+    private TransactionTemplate transactionTemplate;
 
-        Voucher voucher = voucherRepository.findByCode(code);
-        if (voucher == null) {
-            return RedeemResponse.fail("Voucher not found");
+    /** What the transaction hands back: the response, plus what the post-commit audit call needs. */
+    private record RedeemOutcome(RedeemResponse response, String clientCode) {
+        static RedeemOutcome fail(String message) {
+            return new RedeemOutcome(RedeemResponse.fail(message), null);
+        }
+    }
+
+    public RedeemResponse redeem(String code, String userId) {
+        // Checks and writes run in one transaction holding row locks, always taken in the
+        // order voucher -> campaign. The campaign lock serialises all redemptions in a
+        // campaign, which makes the stock and per-user limit checks safe under concurrency.
+        RedeemOutcome outcome = transactionTemplate.execute(tx -> redeemLocked(code, userId));
+
+        // Audit only after commit, and only on success, so no locks are held during the call.
+        if ("OK".equals(outcome.response().getResult())) {
+            try {
+                auditClient.recordRedemption(outcome.clientCode(), code, userId);
+            } catch (Exception e) {
+                log.error("audit call failed");
+            }
         }
 
+        return outcome.response();
+    }
+
+    private RedeemOutcome redeemLocked(String code, String userId) {
+        Voucher voucher = voucherRepository.findByCodeForUpdate(code);
+        if (voucher == null) {
+            return RedeemOutcome.fail("Voucher not found");
+        }
+
+        Campaign campaign = campaignRepository.findByIdForUpdate(voucher.getCampaignId()).get();
+
         if ("REDEEMED".equals(voucher.getStatus())) {
-            return RedeemResponse.fail("Voucher already redeemed");
+            return RedeemOutcome.fail("Voucher already redeemed");
         }
 
         if ("VOID".equals(voucher.getStatus())) {
-            return RedeemResponse.fail("Voucher is void");
+            return RedeemOutcome.fail("Voucher is void");
         }
 
-        Campaign campaign = campaignRepository.findById(voucher.getCampaignId()).get();
-
         if (!campaign.isActive()) {
-            return RedeemResponse.fail("Campaign is not active");
+            return RedeemOutcome.fail("Campaign is not active");
         }
 
         if (campaign.getRemainingStock() <= 0) {
-            return RedeemResponse.fail("Campaign out of stock");
+            return RedeemOutcome.fail("Campaign out of stock");
+        }
+
+        int limit = campaign.getMaxRedemptionsPerUser();
+        if (redemptionRepository.countActiveByUserAndCampaign(userId, campaign.getId()) >= limit) {
+            return RedeemOutcome.fail("Redemption limit reached: user may redeem at most "
+                    + limit + " vouchers in this campaign");
         }
 
         voucher.setStatus("REDEEMED");
@@ -68,13 +102,9 @@ public class VoucherService {
                 voucher.getId(), campaign.getId(), userId, new Date());
         redemptionRepository.save(redemption);
 
-        try {
-            auditClient.recordRedemption(campaign.getClientCode(), voucher.getCode(), userId);
-        } catch (Exception e) {
-            log.error("audit call failed");
-        }
-
-        return RedeemResponse.ok(voucher.getCode(), campaign.getRemainingStock());
+        return new RedeemOutcome(
+                RedeemResponse.ok(voucher.getCode(), campaign.getRemainingStock()),
+                campaign.getClientCode());
     }
 
     public RedeemResponse voidVoucher(String code) {

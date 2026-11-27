@@ -13,9 +13,14 @@ public interface RedemptionRepository extends JpaRepository<Redemption, Long> {
 
     List<Redemption> findByCampaignId(Long campaignId);
 
-    /** Redemptions by this user in this campaign whose voucher has not since been voided. */
-    @Query("select count(r) from Redemption r join Voucher v on v.id = r.voucherId " +
-           "where r.userId = :userId and r.campaignId = :campaignId and v.status <> 'VOID'")
+    /**
+     * Redemptions by this user in this campaign, except those whose voucher exists and is VOID.
+     * There is no FK on voucher_id, so a redemption with a missing voucher still counts
+     * (an inner join would silently drop it and undercount).
+     */
+    @Query("select count(r) from Redemption r " +
+           "where r.userId = :userId and r.campaignId = :campaignId " +
+           "and not exists (select v from Voucher v where v.id = r.voucherId and v.status = 'VOID')")
     long countActiveByUserAndCampaign(@Param("userId") String userId,
                                       @Param("campaignId") Long campaignId);
 }
