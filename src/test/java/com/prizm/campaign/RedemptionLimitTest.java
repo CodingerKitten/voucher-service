@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.ArrayList;
 import java.util.Date;
@@ -23,9 +24,18 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 /**
  * Per-user redemption limit tests.
@@ -250,6 +260,66 @@ class RedemptionLimitTest {
         assertEquals(9, countWith(results, "FAILED", "Voucher already redeemed"));
         assertEquals(1, redemptionRepository.findByCampaignId(c.getId()).size());
         assertEquals(9, campaignRepository.findById(c.getId()).get().getRemainingStock());
+    }
+
+    // The @MockBean AuditClient is reset after each test, so stubs and call counts don't leak.
+
+    @Test
+    void auditCalledOnceAfterSuccessfulRedeem() {
+        Campaign c = newCampaign(2, 10);
+        Voucher v = newVoucher(c.getId());
+        String user = freshUser();
+
+        assertOk(voucherService.redeem(v.getCode(), user));
+
+        verify(auditClient).recordRedemption("TEST", v.getCode(), user);
+    }
+
+    @Test
+    void auditNotCalledWhenLimitRejects() {
+        Campaign c = newCampaign(1, 10);
+        Voucher first = newVoucher(c.getId());
+        Voucher second = newVoucher(c.getId());
+        String user = freshUser();
+
+        assertOk(voucherService.redeem(first.getCode(), user));
+        RedeemResponse rejected = voucherService.redeem(second.getCode(), user);
+
+        assertEquals(limitMessage(1), rejected.getMessage());
+        verify(auditClient).recordRedemption("TEST", first.getCode(), user);
+        verify(auditClient, never()).recordRedemption(any(), eq(second.getCode()), any());
+    }
+
+    @Test
+    void auditFailureDoesNotFailRedeem() {
+        Campaign c = newCampaign(2, 10);
+        Voucher v = newVoucher(c.getId());
+        String user = freshUser();
+        doThrow(new RuntimeException("audit down"))
+                .when(auditClient).recordRedemption(anyString(), anyString(), anyString());
+
+        assertOk(voucherService.redeem(v.getCode(), user));
+
+        assertEquals("REDEEMED", voucherRepository.findById(v.getId()).get().getStatus());
+        assertEquals(1, redemptionRepository.findByCampaignId(c.getId()).size());
+    }
+
+    @Test
+    void auditRunsOutsideTransaction() {
+        Campaign c = newCampaign(2, 10);
+        Voucher v = newVoucher(c.getId());
+        // Record the transaction state rather than asserting inside the answer: redeem()
+        // catches exceptions from the audit call, so an assertion there would be swallowed.
+        List<Boolean> txActiveDuringAudit = new CopyOnWriteArrayList<>();
+        doAnswer(inv -> {
+            txActiveDuringAudit.add(TransactionSynchronizationManager.isActualTransactionActive());
+            return null;
+        }).when(auditClient).recordRedemption(anyString(), anyString(), anyString());
+
+        assertOk(voucherService.redeem(v.getCode(), freshUser()));
+
+        assertEquals(1, txActiveDuringAudit.size(), "audit should be called exactly once");
+        assertFalse(txActiveDuringAudit.get(0), "audit must not run inside the redeem transaction");
     }
 
     @Test
