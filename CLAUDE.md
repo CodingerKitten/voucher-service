@@ -1,7 +1,13 @@
 # CLAUDE.md
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
+## How to read my requests
+My messages are often short. Before acting on any request that changes code:
+1. Restate it in one line: goal, files likely involved, and what "done" means (`./gradlew build` passes; it compiles and runs `./gradlew test`).
+2. If it touches a danger zone, a DB schema or a public API, or "done" is unclear, ask me first. Otherwise go ahead.
+3. Keep the change as small as possible. No unrelated refactors, renames or dependency bumps.
+4. A question ("why does X…", "where is…") gets an answer, not an edit.
+5. Finish with: what changed, how you verified it, and anything you're unsure of.
 ## Context
 
 Spring Boot 3.2 / Java 17 service for redeeming promotional-campaign vouchers. This is a take-home exercise: the task and deliverables are in `../BRIEF.md` (add a per-user redemption limit per campaign, default `2` for existing campaigns; keep the change proportionate to 3–4 hours; deliver `NOTES.md` covering what changed, what was deliberately left alone, and next steps). Treat the code as an inherited production codebase: note problems you find, but don't fix everything.
